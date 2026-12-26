@@ -1,10 +1,15 @@
-# KabutoCrunch 1.01
+# KabutoCrunch 1.02
 
-Minor fixes and decoding speed improvements.
+The default raw 6502 decoder shrank from 383 to 376 bytes and used 0.42%
+fewer cycles across six games. The compact decoder shrank from 306 to 292
+bytes and used 7.80% fewer cycles. Define `KCRUNCH_COMPACT` before importing
+`src/asm/dcrunch.asm` to select it. The stream format and encoder decisions
+are unchanged from 1.01.
 
-The native 6502 decoder now uses 4.49% fewer cycles on the six-game benchmark
-and shrinks from 397 to 383 bytes. Packed streams remain byte-for-byte compatible.
-The Java plugin is rebuilt from the current source with version metadata.
+The command line now selects PRG ranges before applying `--relocate-origin`.
+Use `--relocate-end` for a fixed packed end address and `--stub` for custom
+BASIC startup bytes. Both `--exit-on-warn` and `--exit_on_warn` are accepted.
+See the [usage examples](README.md#prg-relocation).
 
 ## Source repository contents
 
@@ -40,18 +45,11 @@ require Python, py65, Java and KickAssembler, but no C compiler or JDK.
 
 ## Validation
 
-The preceding audit passed 490 checks including six local games. The updated
-release passes 452 self-contained native/SFX round-trip and execution checks,
-plus the four regular/in-place integration examples. GCC builds with
-`-Wall -Wextra -Werror`. Historical corpus measurements remain in docs/.
-All eight VICE SFX variant/relocation checks also pass, and all four SFX arrays
-regenerate byte-for-byte from the original Dali-derived assembly source.
-
-The plugin passes 62 Java/C byte comparisons with independent C verification,
-62 Java test-decoder round trips, suffix-array/length-code self-tests, concurrent
-encoder calls, eight assembled raw/Mem examples (both formats and region orders),
-four modifiers in one assembly, and ten invalid assembler inputs. Each example
-checks the full output including gaps and executes its decompressed code.
+Run `make test` and `make test-legal` with `KICKASS=/path/to/KickAss.jar`
+to check both opcode configurations. The tests cover raw and header-based
+decoding, page boundaries, compact literals, SFX relocation, in-place
+examples and plugin compatibility. See [performance results](docs/performance.md)
+for the six-game measurements.
 
 Payloads are limited to 1..65,535 bytes. A 65,536-byte payload could previously
 produce an unrepresentable literal run at high speed settings. Both the C
@@ -62,12 +60,10 @@ execution tests, which reserve memory for the decoder, stack and packed source.
 SFX automatically selects Dali. Use `$01=$37` with `--cli` for the standard
 KERNAL IRQ handler; custom mappings require an appropriate visible handler.
 
-`make test` includes native, SFX, integration-example and plugin tests.
-
 ## Packaging
 
-After building and testing, `python tools/package_release.py --version 1.01`
-creates `dist/kabutocrunch-1.01-windows-x64.zip` and `dist/SHA256SUMS.txt`.
+After building and testing, `python tools/package_release.py --version 1.02`
+creates `dist/kabutocrunch-1.02-windows-x64.zip` and `dist/SHA256SUMS.txt`.
 The manifest includes only the executable, plugin, docs/licenses, assembly,
 examples and binary-compatible Python tests. The executable and JAR must already
 have been built. Source remains available in the repository; it is not included

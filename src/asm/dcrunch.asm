@@ -1,8 +1,10 @@
 // Define KCRUNCH_LEGAL_OPCODES before importing for documented 6502 instructions.
 // Fast decoder for the default KabutoCrunch bitstream.
 //#define KABUTORAW
-// Comment out for a smaller decoder that keeps the other hot-path wins.
+// Define KCRUNCH_COMPACT before importing to share length and literal code.
+#if !KCRUNCH_COMPACT
 #define KCRUNCH_FAST_LITERALS
+#endif
 
 #if KABUTORAW
 .macro KABUTO_RAWDECRUNCH(src,dst)
@@ -79,11 +81,13 @@ kabuto:
 	rawdecrunch:
 			stx lz_src + 1
 			sty lz_src + 0
-			ldx #$02
+			.if (LZ_BITS_LEFT != 1) {
+				ldx #$02
+			}
 			:init_lz_bits()
 			ldy #$00                        //needs to be set in any case, also plain decomp enters here
 			sty lz_offset_lo + 1           //initialize offset with $0000
-			sty lz_offset_hi + 1
+			sty lz_offset_hi + 1		// Y is zero for control-byte reads.
 			// The branch operand is assembled for the initial distance-1 state.
 			sty lz_len_hi
 
@@ -118,49 +122,53 @@ kabuto:
 #endif
 
 #if KCRUNCH_FAST_LITERALS
-			// For runs of six bytes or more, bias both pointers by
-			// length - 256 and start Y at -length. Copy forward in pairs
+			// For partial runs of five bytes or more, bias both pointers by
+			// length - 256 and start Y at -length. Copy forward in groups of four
 			// so overlapping input is read before it can be overwritten.
 lz_cp_lit_fast_setup:
+			clc
+			adc lz_src
+			sta lz_src
+			bcs !+
+			dec lz_src + 1
+!:
 			txa
 			clc
-			adc lz_src + 0
-			sta lz_src + 0
-			lda #$ff
-			adc lz_src + 1
-			sta lz_src + 1
-
-			txa
-			clc
-			adc lz_dst + 0
-			sta lz_dst + 0
-			lda #$ff
-			adc lz_dst + 1
-			sta lz_dst + 1
-
+			adc lz_dst
+			sta lz_dst
+			bcs !+
+			dec lz_dst + 1
+!:
 			txa
 			eor #$ff
 			tay
 			iny
-lz_cp_lit_fast_patch:
-			lda lz_dst + 0
-			sta lz_fast_dst + 0
-			sta lz_fast_dst_tail + 0
-			lda lz_dst + 1
-			sta lz_fast_dst + 1
-			sta lz_fast_dst_tail + 1
-			tya
+			// A still holds ~length. Its low bits 00,01,10,11
+			// select three, two, one or four copies before the first wrap test.
 			lsr
-			bcs lz_cp_lit_fast_tail		// Odd count: enter on the second byte.
+			bcc !odd+
+			lsr
+			bcc lz_cp_lit_fast_pair
+			bcs lz_cp_lit_fast
+!odd:
+			lsr
+			bcs lz_cp_lit_fast_tail
+			bcc lz_cp_lit_fast_three
 lz_cp_lit_fast:
 			lda (lz_src),y
-.label lz_fast_dst = * + 1
-			sta $beef,y
+			sta (lz_dst),y
+			iny
+lz_cp_lit_fast_three:
+			lda (lz_src),y
+			sta (lz_dst),y
+			iny
+lz_cp_lit_fast_pair:
+			lda (lz_src),y
+			sta (lz_dst),y
 			iny
 lz_cp_lit_fast_tail:
 			lda (lz_src),y
-.label lz_fast_dst_tail = * + 1
-			sta $beef,y
+			sta (lz_dst),y
 			iny
 			bne lz_cp_lit_fast
 			inc lz_src + 1
@@ -190,6 +198,7 @@ lz_start_over:
 			:get_lz_bit()
 			bcs lz_match
 lz_literal:
+#if KCRUNCH_FAST_LITERALS
 			lda #$01
 			:get_lz_bit()
 			bcs !skp+
@@ -201,16 +210,16 @@ lz_literal:
 !skp:
 			bne !skp+
 			jsr lz_refill_bits
-			//:_lz_refill_bits()
 !skp:
-			tax
-lz_l_page_:
-#if KCRUNCH_FAST_LITERALS
-			cpx #$06
-			bcs lz_cp_lit_fast_setup
+#else
+			jsr lz_read_length
 #endif
+			tax
+#if KCRUNCH_FAST_LITERALS
+			cpx #$05
+			bcs lz_cp_lit_fast_setup
 lz_cp_lit:
-			lda (lz_src),y			///!\ Need to copy this way, or we run into danger to copy from an area that is yet blocked by barrier, this totally sucks, loading in order reveals that
+			lda (lz_src),y
 			sta (lz_dst),y
 
 			inc lz_src + 0
@@ -222,6 +231,35 @@ lz_dst_inc_:
 			dex
 			bne lz_cp_lit
 
+#else
+			// X counts down to zero. Y is the number copied modulo 256.
+			// On a full page only the two high bytes change.
+lz_cp_lit_indexed:
+			lda (lz_src),y
+			sta (lz_dst),y
+			iny
+			dex
+			bne lz_cp_lit_indexed
+			tya
+			beq !page+
+			clc
+			adc lz_src
+			sta lz_src
+			bcc !+
+			inc lz_src + 1
+			clc
+!:
+			tya
+			ldy #0
+			adc lz_dst
+			sta lz_dst
+			bcc lz_cp_lit_done
+			bcs !dst+
+!page:
+			inc lz_src + 1
+!dst:
+			inc lz_dst + 1
+#endif
 lz_cp_lit_done:
 			lda lz_len_hi			//more pages to copy?
 			bne lz_l_page
@@ -241,13 +279,8 @@ lz_match:
 			inc lz_src + 1
 lz_offset_selector_ready:
 			bcc lz_long_offset
-#if KCRUNCH_LEGAL_OPCODES
-            lda #$00
-            clc
-#else
-			anc #$00			//A = 0, C = 0: high-group low bit for metadata ROR
-#endif
-			sta lz_offset_hi + 1
+			clc
+			sty lz_offset_hi + 1		// Y is zero for control-byte reads.
 lz_offset_metadata:
 			ldx #MATCH_LOOP_NORMAL
 			lda (lz_src),y
@@ -304,14 +337,15 @@ lz_long_offset_end:
 lz_l_page:
 			dec lz_len_hi
 #if KCRUNCH_FAST_LITERALS
-			jmp lz_cp_lit_fast_patch
+			jmp lz_cp_lit_fast
 #else
-			jmp lz_l_page_
+			jmp lz_cp_lit_indexed
 #endif
 
 lz_inc_src1:
 			inc lz_src + 1
 			jmp lz_inc_src1_
+#if KCRUNCH_FAST_LITERALS
 lz_inc_src3:
 			inc lz_src + 1
 			jmp lz_inc_src3_
@@ -319,10 +353,12 @@ lz_dst_inc:
 			inc lz_dst + 1
 			jmp lz_dst_inc_
 
+#endif
 			//------------------
 			//REPEAT LAST OFFSET
 			//------------------
 lz_repeat:
+#if KCRUNCH_FAST_LITERALS
 			lda #$01
 			:get_lz_bit()			//cheaper with 2 branches, as initial branch to lz_literal therefore is removed
 			bcs !skp+
@@ -335,6 +371,9 @@ lz_repeat:
 			bne !skp+
 			jsr lz_refill_bits		//fetch more bits
 !skp:
+#else
+			jsr lz_read_length
+#endif
 			sbc #$01			//subtract 1, will be added again on adc as C = 1
 			sec
 lz_match_big:						//we enter with length - 1 here from normal match
@@ -395,6 +434,14 @@ lz_inc_src2:
 			//------------------
 			//ELIAS FETCH
 			//------------------
+#if !KCRUNCH_FAST_LITERALS
+// Literal and repeat lengths begin by testing the stop bit.
+lz_read_length:
+			lda #1
+			:get_lz_bit()
+			bcc lz_get_loop
+			bne lz_lend
+#endif
 lz_refill_bits:
 			tax
 			lda (lz_src),y
@@ -427,41 +474,3 @@ lz_length_16:						//happens very rarely
 !skp:
 			rts
 }
-
-/*
-.macro _lz_refill_bits()
-{
-lz_refill_bits:
-			tax
-			lda (lz_src),y
-			:set_lz_bit_marker()
-			sta lz_bits
-			inc lz_src + 0 		//postponed, so no need to save A on next_page call
-			bne lz_inc_src2_
-			inc lz_src + 1
-lz_inc_src2_:
-			txa				//also postpone, so A can be trashed on lz_inc_src above
-			bcs lz_lend
-lz_get_loop:
-			:get_lz_bit()			//fetch payload bit
-lz_length_16_:
-			rol				//can also moved to front and executed once on start
-			bcs lz_length_16		//first 1 drops out from lowbyte, need to extend to 16 bit, unfortunatedly this does not work with inverted numbers
-			:get_lz_bit()
-			bcc lz_get_loop
-			beq lz_refill_bits
-lz_lend:
-			bne !skp+
-lz_length_16:						//happens very rarely
-			pha				//save LSB
-			tya				//was lda #$01, but A = 0 + upcoming rol makes this also start with MSB = 1
-			jsr lz_length_16_		//get up to 7 more bits
-			sta lz_len_hi			//save MSB
-			pla				//restore LSB
-			bne !skp+
-			dec lz_len_hi
-			tya
-!skp:
-			//rts
-}
-*/	

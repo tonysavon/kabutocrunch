@@ -4,10 +4,8 @@
 #include <string.h>
 #ifdef KCRUNCH_LEGAL_OPCODES
 #include "sfx_legal.h"
-#define SFX_FAST_RELOC_SOURCE 0x14
 #else
 #include "sfx.h"
-#define SFX_FAST_RELOC_SOURCE 0x13
 #endif
 #include "kc_lib.h"
 #include "kc_format.h"
@@ -44,6 +42,8 @@ typedef struct ctx {
     int cbm_range_from;
     int cbm_range_to;
     int cbm_relocate_packed_addr;
+    int cbm_relocate_end_addr;
+    const char *stub;
     int cbm_relocate_origin_addr;
     int cbm_relocate_sfx_addr;
     int cbm_prefix_from;
@@ -369,40 +369,51 @@ static void write_packed_stream(ctx* ctx) {
     unsigned int var_dali_01;
     unsigned int var_dali_cli;
 
-    unsigned int sfx_addr = 0x801;
-    int before_reloc = -1;
-
     if (ctx->sfx) {
         printf("Creating sfx with start-address $%04x\n", ctx->sfx_addr);
+        const unsigned char *sfx_template;
         if (ctx->sfx_small) {
-            if (ctx->sfx_effect) {
-                ctx->sfx_size = sizeof(decruncher_small_effect);
-                ctx->sfx_code = (unsigned char *)malloc(ctx->sfx_size);
-                memcpy(ctx->sfx_code, decruncher_small_effect, ctx->sfx_size);
-            } else {
-                ctx->sfx_size = sizeof(decruncher_small);
-                ctx->sfx_code = (unsigned char *)malloc(ctx->sfx_size);
-                memcpy(ctx->sfx_code, decruncher_small, ctx->sfx_size);
-            }
+            sfx_template = ctx->sfx_effect ? decruncher_small_effect : decruncher_small;
+            ctx->sfx_size = ctx->sfx_effect ? sizeof(decruncher_small_effect) : sizeof(decruncher_small);
         } else {
-            if (ctx->sfx_effect) {
-                ctx->sfx_size = sizeof(decruncher_effect);
-                ctx->sfx_code = (unsigned char *)malloc(ctx->sfx_size);
-                memcpy(ctx->sfx_code, decruncher_effect, ctx->sfx_size);
-            } else {
-                ctx->sfx_size = sizeof(decruncher);
-                ctx->sfx_code = (unsigned char *)malloc(ctx->sfx_size);
-                memcpy(ctx->sfx_code, decruncher, ctx->sfx_size);
-            }
+            sfx_template = ctx->sfx_effect ? decruncher_effect : decruncher;
+            ctx->sfx_size = ctx->sfx_effect ? sizeof(decruncher_effect) : sizeof(decruncher);
         }
+        ctx->sfx_code = malloc(ctx->sfx_size);
+        if (!ctx->sfx_code) {
+            fprintf(stderr, "Error: Insufficient memory\n");
+            exit(1);
+        }
+        memcpy(ctx->sfx_code, sfx_template, ctx->sfx_size);
         ctx->sfx_size -= DALI_VARS_SIZE;
 
+        enum { BASIC_SIZE = 12, CODE_START = 2 + BASIC_SIZE };
         unsigned int load = ctx->cbm_relocate_sfx_addr >= 0 ?
             (unsigned int)ctx->cbm_relocate_sfx_addr : 0x0801;
-        unsigned int image_size = (unsigned int)ctx->sfx_size - 2 +
-            (unsigned int)ctx->packed_size - (ctx->cbm_relocate_sfx_addr >= 0 ? 12 : 0);
+        unsigned int stub_size = ctx->cbm_relocate_sfx_addr >= 0 ? 0 : BASIC_SIZE;
+        unsigned char *stub = ctx->sfx_code + 2;
+        if (ctx->stub) {
+            size_t length = strlen(ctx->stub);
+            if (!length || length % 2 || length / 2 > BUFFER_SIZE ||
+                strspn(ctx->stub, "0123456789abcdefABCDEF") != length) {
+                fprintf(stderr, "Error: --stub expects pairs of hexadecimal digits\n");
+                exit(1);
+            }
+            stub_size = (unsigned int)(length / 2);
+            stub = malloc(stub_size);
+            if (!stub) {
+                fprintf(stderr, "Error: Insufficient memory\n");
+                exit(1);
+            }
+            for (unsigned int i = 0; i < stub_size; i++) {
+                char pair[] = { ctx->stub[2*i], ctx->stub[2*i+1], 0 };
+                stub[i] = (unsigned char)strtoul(pair, NULL, 16);
+            }
+        }
+        unsigned int entry = load + stub_size;
+        unsigned int image_size = stub_size + ctx->sfx_size - CODE_START + (unsigned int)ctx->packed_size;
         if (load < 0x0200 || load + image_size > BUFFER_SIZE ||
-            (load < 0xc000 && load + 32 > 0xa000) || load + 32 > 0xd000) {
+            (load < 0xc000 && entry + 20 > 0xa000) || entry + 20 > 0xd000) {
             fprintf(stderr, "Error: SFX load image does not fit RAM or bootstrap overlaps banked ROM/I/O\n");
             exit(1);
         }
@@ -435,8 +446,13 @@ static void write_packed_stream(ctx* ctx) {
         ctx->sfx_code[dali_src + 0] = (0x10000 - (unsigned int)ctx->packed_size) & 0xff;
         ctx->sfx_code[dali_src + 1] = ((0x10000 - (unsigned int)ctx->packed_size) >> 8) & 0xff;
 
-        ctx->sfx_code[dali_data_end + 0] = (sfx_addr + ctx->sfx_size - 2 + (unsigned int)ctx->packed_size - 0x100) & 0xff;
-        ctx->sfx_code[dali_data_end + 1] = ((sfx_addr + ctx->sfx_size - 2 + (unsigned int)ctx->packed_size - 0x100) >> 8) & 0xff;
+        // The embedded source operand points one byte before the ZP copy.
+        unsigned int source = entry + get_var(ctx, dali_sfx_src) - (0x0801 + BASIC_SIZE);
+        unsigned int data_end = load + image_size - 0x100;
+        ctx->sfx_code[dali_sfx_src] = source & 255;
+        ctx->sfx_code[dali_sfx_src + 1] = source >> 8;
+        ctx->sfx_code[dali_data_end] = data_end & 255;
+        ctx->sfx_code[dali_data_end + 1] = data_end >> 8;
 
         ctx->sfx_code[dali_data_size_hi] = 0xff - (((ctx->packed_size + 0x100) >> 8) & 0xff);
 
@@ -452,71 +468,50 @@ static void write_packed_stream(ctx* ctx) {
             exit(1);
         }
         printf("original: $%04x-$%04x ($%04x) 100%%\n", (int)ctx->cbm_orig_addr, (int)ctx->cbm_orig_addr + (int)ctx->unpacked_size, (int)ctx->unpacked_size);
-        if (ctx->cbm_relocate_sfx_addr >= 0) {
-            sfx_addr = ctx->cbm_relocate_sfx_addr;
-            if (ctx->sfx_small) {
-                ctx->sfx_code[dali_sfx_src + 0] = (ctx->cbm_relocate_sfx_addr + 0xd) & 255;
-                ctx->sfx_code[dali_sfx_src + 1] = (ctx->cbm_relocate_sfx_addr + 0xd) >> 8;
-            } else {
-                ctx->sfx_code[dali_sfx_src + 0] = (ctx->cbm_relocate_sfx_addr + SFX_FAST_RELOC_SOURCE) & 255;
-                ctx->sfx_code[dali_sfx_src + 1] = (ctx->cbm_relocate_sfx_addr + SFX_FAST_RELOC_SOURCE) >> 8;
-            }
-            ctx->sfx_code[dali_data_end + 0] = (ctx->cbm_relocate_sfx_addr + ctx->sfx_size - 2 + (unsigned int)ctx->packed_size - 0x100 - 0x0c) & 0xff;
-            ctx->sfx_code[dali_data_end + 1] = ((ctx->cbm_relocate_sfx_addr + ctx->sfx_size - 2 + (unsigned int)ctx->packed_size - 0x100 - 0x0c) >> 8) & 0xff;
-
-            fputc(ctx->cbm_relocate_sfx_addr & 255, fp);
-            fputc(ctx->cbm_relocate_sfx_addr >> 8, fp);
-
-            if (fwrite(ctx->sfx_code + 0xe, sizeof(char), ctx->sfx_size - 0xe, fp) != (size_t)(ctx->sfx_size - 0xe)) {
-                fprintf(stderr, "Error: Cannot write output file %s\n", ctx->output_name);
-                exit(1);
-            }
-        } else {
-            if (fwrite(ctx->sfx_code, sizeof(char), ctx->sfx_size, fp) != (size_t)ctx->sfx_size) {
-                fprintf(stderr, "Error: Cannot write output file %s\n", ctx->output_name);
-                exit(1);
-            }
+        file_write_byte(load & 255, fp);
+        file_write_byte(load >> 8, fp);
+        size_t code_size = ctx->sfx_size - CODE_START;
+        if (fwrite(stub, 1, stub_size, fp) != stub_size ||
+            fwrite(ctx->sfx_code + CODE_START, 1, code_size, fp) != code_size) {
+            fprintf(stderr, "Error: Cannot write output file %s\n", ctx->output_name);
+            exit(1);
         }
-        printf("packed:   $%04x-$%04x ($%04x) %3.2f%%\n", sfx_addr, sfx_addr + (int)ctx->sfx_size + (int)ctx->packed_size, (int)ctx->sfx_size + (int)ctx->packed_size, ((float)(ctx->packed_size + (int)ctx->sfx_size) / (float)(ctx->unpacked_size) * 100.0));
+        if (ctx->stub) free(stub);
+        free(ctx->sfx_code);
+        printf("packed:   $%04x-$%04x ($%04x) %3.2f%%\n", load, load + image_size,
+               image_size, 100.0 * image_size / ctx->unpacked_size);
     } else {
+        if (ctx->cbm_relocate_origin_addr >= 0) ctx->cbm = TRUE;
+        int image_size = (int)ctx->packed_size + 2;  // Includes the destination word.
+        ctx->cbm_packed_addr = ctx->cbm_orig_addr + (int)ctx->unpacked_size - image_size;
+        if (ctx->cbm_relocate_end_addr >= 0) {
+            ctx->cbm_packed_addr = ctx->cbm_relocate_end_addr - image_size;
+            if (ctx->cbm_packed_addr < 0) {
+                fprintf(stderr, "Error: Packed image would start below $0000\n");
+                exit(1);
+            }
+        } else if (ctx->cbm_relocate_packed_addr >= 0) {
+            ctx->cbm_packed_addr = ctx->cbm_relocate_packed_addr;
+        }
+        if (ctx->cbm && (ctx->cbm_relocate_packed_addr >= 0 || ctx->cbm_relocate_origin_addr >= 0) &&
+            (ctx->cbm_packed_addr < 0 || ctx->cbm_packed_addr + image_size > BUFFER_SIZE)) {
+            fprintf(stderr, "Error: Relocated packed image does not fit RAM\n");
+            exit(1);
+        }
+        if (ctx->cbm && ctx->cbm_packed_addr < 0xe000 &&
+            ctx->cbm_packed_addr + image_size > 0xd000) {
+            fprintf(stderr, "Warning: Packed file lies in I/O-range from $d000-$dfff\n");
+            if (ctx->exit_on_warn) exit(1);
+        }
         fp = fopen(ctx->output_name, "wb");
         if (!fp) {
             fprintf(stderr, "Error: Cannot create output file (%s)\n", ctx->output_name);
             exit(1);
         }
-        if (ctx->cbm_relocate_origin_addr >= 0) {
-            ctx->cbm_orig_addr = ctx->cbm_relocate_origin_addr;
-            ctx->cbm = TRUE;
-        }
-
-        if (ctx->cbm_relocate_packed_addr >= 0) {
-            if (ctx->inplace) {
-                before_reloc = ctx->cbm_range_to - (int)ctx->packed_size - 2;
-            } else {
-                before_reloc = ctx->cbm_range_to - 2 - (int)(ctx->unpacked_size - (ctx->unpacked_size - ctx->packed_size));
-            }
-            ctx->cbm_packed_addr = ctx->cbm_relocate_packed_addr;
-        } else {
-            if (ctx->inplace) {
-                ctx->cbm_packed_addr = ctx->cbm_range_to - (int)ctx->packed_size - 2;
-            } else {
-                ctx->cbm_packed_addr = ctx->cbm_range_to - 2 - (int)(ctx->unpacked_size - (ctx->unpacked_size - ctx->packed_size));
-            }
-        }
-
         if (ctx->cbm) {
             printf("original: $%04x-$%04x ($%04x) 100%%\n", (int)ctx->cbm_orig_addr, (int)ctx->cbm_orig_addr + (int)ctx->unpacked_size, (int)ctx->unpacked_size);
-            if (before_reloc >= 0 && ctx->inplace) {
-                printf("packed:   $%04x-$%04x ($%04x) %3.2f%%\n", (int)before_reloc, (int)before_reloc + (int)ctx->packed_size + 2, (int)ctx->packed_size + 2, ((float)(ctx->packed_size) / (float)(ctx->unpacked_size) * 100.0));
-                printf("reloc:    $%04x-$%04x ($%04x) %3.2f%%\n", (int)ctx->cbm_packed_addr, (int)ctx->cbm_packed_addr + (int)ctx->packed_size + 2, (int)ctx->packed_size + 2, ((float)(ctx->packed_size) / (float)(ctx->unpacked_size) * 100.0));
-            } else {
-                printf("packed:   $%04x-$%04x ($%04x) %3.2f%%\n", (int)ctx->cbm_packed_addr + 2, (int)ctx->cbm_packed_addr + (int)ctx->packed_size + 2, (int)ctx->packed_size, ((float)(ctx->packed_size) / (float)(ctx->unpacked_size) * 100.0));
-            }
-            if ((ctx->cbm_packed_addr >= 0xd000 && ctx->cbm_packed_addr < 0xe000) || (ctx->cbm_packed_addr < 0xd000 && ctx->cbm_packed_addr + (int)ctx->packed_size + 2 > 0xd000)) {
-                fprintf(stderr, "Warning: Packed file lies in I/O-range from $d000-$dfff\n");
-                if (ctx->exit_on_warn) exit(1);
-            }
-
+            printf("packed:   $%04x-$%04x ($%04x) %3.2f%%\n", ctx->cbm_packed_addr,
+                   ctx->cbm_packed_addr + image_size, image_size, 100.0 * image_size / ctx->unpacked_size);
             file_write_byte(ctx->cbm_packed_addr & 255, fp);
             file_write_byte((ctx->cbm_packed_addr >> 8) & 255, fp);
 
@@ -752,10 +747,8 @@ static void do_compress(ctx* ctx) {
     }
     fclose(ufp);
 
-    if (ctx->cbm_relocate_origin_addr >= 0) {
-        ctx->cbm_orig_addr = ctx->cbm_relocate_origin_addr;
-    } else if (!ctx->cbm) {
-        ctx->cbm_orig_addr = 0;
+    if (!ctx->cbm) {
+        ctx->cbm_orig_addr = ctx->cbm_relocate_origin_addr >= 0 ? ctx->cbm_relocate_origin_addr : 0;
     } else if (ctx->unpacked_size >= 2) {
         ctx->cbm_orig_addr = ctx->unpacked_data[0] + (ctx->unpacked_data[1] << 8);
     } else {
@@ -819,7 +812,14 @@ static void do_compress(ctx* ctx) {
 
     ctx->unpacked_data += (ctx->cbm_range_from - ctx->cbm_orig_addr);
     ctx->unpacked_size -= (size_t)(ctx->cbm_range_from - ctx->cbm_orig_addr);
-    ctx->cbm_orig_addr = ctx->cbm_range_from;
+    // Select the slice and dictionary in source coordinates before relocation.
+    ctx->cbm_orig_addr = ctx->cbm_relocate_origin_addr >= 0 ?
+        ctx->cbm_relocate_origin_addr : ctx->cbm_range_from;
+    if (ctx->cbm_relocate_origin_addr >= 0 &&
+        ctx->unpacked_size > (size_t)(BUFFER_SIZE - ctx->cbm_orig_addr)) {
+        fprintf(stderr, "Error: Relocated output exceeds 64 KiB\n");
+        exit(1);
+    }
 
     if (ctx->unpacked_size > MAX_VARLEN) {
         fprintf(stderr, "Error: Payload must contain 1..65535 bytes\n");
@@ -927,6 +927,7 @@ int main(int argc, char *argv[]) {
     ctx.cbm_range_from = -1;
     ctx.cbm_range_to = -1;
     ctx.cbm_relocate_packed_addr = -1;
+    ctx.cbm_relocate_end_addr = -1;
     ctx.cbm_relocate_origin_addr = -1;
     ctx.cbm_relocate_sfx_addr = -1;
     ctx.cbm_prefix_from = -1;
@@ -961,7 +962,7 @@ int main(int argc, char *argv[]) {
                 show_version = TRUE;
             } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
                 exit_help = 0;
-            } else if (!strcmp(argv[i], "--exit_on_warn")) {
+            } else if (!strcmp(argv[i], "--exit_on_warn") || !strcmp(argv[i], "--exit-on-warn")) {
                 ctx.exit_on_warn = TRUE;
             } else if (!strcmp(argv[i], "--stats")) {
                 ctx.show_stats = TRUE;
@@ -994,6 +995,11 @@ int main(int argc, char *argv[]) {
             } else if (!strcmp(argv[i], "--relocate-packed")) {
                 char *option = argv[i];
                 ctx.cbm_relocate_packed_addr = read_number(option_value(argc, argv, &i), option, 65536);
+            } else if (!strcmp(argv[i], "--relocate-end")) {
+                char *option = argv[i];
+                ctx.cbm_relocate_end_addr = read_number(option_value(argc, argv, &i), option, BUFFER_SIZE);
+            } else if (!strcmp(argv[i], "--stub")) {
+                ctx.stub = option_value(argc, argv, &i);
             } else if (!strcmp(argv[i], "--relocate-origin")) {
                 char *option = argv[i];
                 ctx.cbm_relocate_origin_addr = read_number(option_value(argc, argv, &i), option, 65536);
@@ -1030,7 +1036,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (ctx.sfx) ctx.dali = TRUE;
-    printf("KabutoCrunch 1.01 - by Antonio Savona\n");
+    printf("KabutoCrunch 1.02 - by Antonio Savona\n");
 #ifdef KCRUNCH_LEGAL_OPCODES
     printf("SFX build: documented 6502 opcodes only\n");
 #endif
@@ -1055,9 +1061,11 @@ int main(int argc, char *argv[]) {
                         "  --prefix-from [num]         Use preceding data from [num] on as dictionary (in combination with --from).\n"
                         "  --prefix-file [file]        Use preceding data from [file] as dictionary.\n"
                         "  --relocate-packed [num]     Relocate packed data to desired address [num] (resulting file can't be decompressed inplace!)\n"
-                        "  --relocate-origin [num]     Set load-address of source file to [num] prior to compression. If used on bin-files, load-address and depack-target is prepended on output.\n"
+                        "  --stub [hexdata]            Replace the SFX BASIC stub with hex bytes (no load address).\n"
+                        "  --relocate-end [num]        End packed PRG immediately before [num] (up to 65536).\n"
+                        "  --relocate-origin [num]     Relocate the selected PRG range to [num]. If used on bin-files, load-address and depack-target is prepended on output.\n"
                         "  --relocate-sfx [num]        Set load-address sfx-packed file to [num], basic header will then be omitted.\n"
-                        "  --exit_on_warn              Exit on warnings like they happen when crossing the i/o-range.\n"
+                        "  --exit-on-warn              Fail on packed I/O overlap (alias --exit_on_warn).\n"
                         "  --stats                     Show compression statistics.\n"
                         "  --max-match [num]           Limit match length to [num] (0 = unlimited).\n"
                         "  --speed [0..15]             Favor fewer, faster tokens (default 2; 0 = smallest).\n"
@@ -1069,6 +1077,16 @@ int main(int argc, char *argv[]) {
         if (argc <= (2 + show_version)) exit(exit_help);
     }
 
+    if (ctx.stub && (!ctx.sfx || ctx.cbm_relocate_sfx_addr >= 0)) {
+        fprintf(stderr, "Error: --stub requires --sfx without --relocate-sfx\n");
+        exit(1);
+    }
+    if (ctx.cbm_relocate_end_addr >= 0 &&
+        (ctx.cbm_relocate_packed_addr >= 0 || ctx.sfx || ctx.inplace > 0 ||
+         (!ctx.cbm && ctx.cbm_relocate_origin_addr < 0) || do_verify_mode || do_decompress_mode)) {
+        fprintf(stderr, "Error: --relocate-end requires non-inplace PRG output without --relocate-packed or SFX\n");
+        exit(1);
+    }
     if (!ctx.sfx && ctx.cbm_relocate_sfx_addr >= 0) {
         fprintf(stderr, "Info: No sfx, ignoring --relocate-sfx option\n");
     }

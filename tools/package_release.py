@@ -20,7 +20,7 @@ def archive(path, entries):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--version', default='1.0')
+    parser.add_argument('--version', default='1.02')
     args = parser.parse_args()
     if not args.version or any(c not in '0123456789.-' for c in args.version):
         raise SystemExit('Version must contain only digits, dots and hyphens')
@@ -35,7 +35,8 @@ def main():
                   'tools/test_examples.py', 'tools/test_plugin.py', 'tools/smoke_vice.py')
     binary = {name: data for name, data in source.items()
               if name in ('README.md', 'RELEASE.md', 'LICENSE', 'plugin/README.md',
-                          'requirements-test.txt', 'docs/performance.md', *test_files)
+                          'requirements-test.txt', 'docs/performance.md',
+                          'benchmarks/scatterplot.png', *test_files)
               or name.startswith(('licenses/', 'src/asm/', 'examples/'))}
     binary['kcrunch.exe'] = executable.read_bytes()
     binary['build/kabutocrunch-kickass.jar'] = plugin.read_bytes()

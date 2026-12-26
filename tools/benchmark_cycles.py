@@ -119,7 +119,9 @@ def assemble_decoder(jar: pathlib.Path, directory: pathlib.Path,
     decoder_name = "dcrunch_dali.asm" if dali else "dcrunch.asm"
     decoder = (ROOT / "src/asm" / decoder_name).resolve().as_posix()
     decoder_text = pathlib.Path(decoder).read_text()
-    if not fast_literals:
+    if not fast_literals and not dali:
+        decoder_text = '#define KCRUNCH_COMPACT\n' + decoder_text
+    elif not fast_literals:
         decoder_text = decoder_text.replace('#define KCRUNCH_FAST_LITERALS',
                                             '//#define KCRUNCH_FAST_LITERALS')
     local_decoder = directory / decoder_name
@@ -253,6 +255,8 @@ def main() -> int:
     parser.add_argument("--kickass-jar", type=pathlib.Path, default=KICKASS)
     parser.add_argument("--speed", type=int,
                         help="encoder --speed bias; defaults to the encoder default")
+    parser.add_argument("--compact", action="store_true",
+                        help="benchmark the compact decoder")
     parser.add_argument("--dali", action="store_true",
                         help="benchmark classic Dali format and its fast decoder")
     parser.add_argument("--legal-opcodes", action="store_true")
@@ -271,7 +275,8 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="kabutocrunch-cycles-") as temp_name:
         temp = pathlib.Path(temp_name)
         encoder = build_encoder(temp, args.legal_opcodes)
-        payload = assemble_decoder(args.kickass_jar, temp, args.dali, args.legal_opcodes)
+        payload = assemble_decoder(args.kickass_jar, temp, args.dali, args.legal_opcodes,
+                                   fast_literals=not args.compact)
         print(f"decoder size: {len(payload) - ENTRY_STUB_SIZE} bytes")
         print("game          packed  output      cycles  cycles/byte")
         for name, path in cases:

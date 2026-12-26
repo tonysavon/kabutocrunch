@@ -118,7 +118,51 @@ def main():
         temp = pathlib.Path(directory)
         encoder = build_encoder(temp, args.legal_opcodes)
         decoders = [assemble_decoder(args.kickass_jar, temp, dali, args.legal_opcodes) for dali in (False, True)]
+        compact = assemble_decoder(args.kickass_jar, temp, legal_opcodes=args.legal_opcodes,
+                                   fast_literals=False)
         checks = 0
+        # Select a PRG slice using source addresses, then relocate its output.
+        prg, packed = temp / 'slice.prg', temp / 'result.prg'
+        data = bytes(range(32)) * 8
+        prg.write_bytes(b'\x00\x20' + b'A' * 256 + data + b'B' * 256)
+        select = ['--from', '0x2100', '--to', '0x2200', '--relocate-origin', '0x1000']
+        command = [str(encoder), '-o', str(packed)]
+        for dali in (False, True):
+            for end in (None, 0x9000, 65536):
+                flags = ['--dali'] if dali else []
+                if end:
+                    flags += ['--relocate-end', str(end)]
+                run([*command, *select, *flags, str(prg)])
+                image = packed.read_bytes()
+                assert int.from_bytes(image[:2], 'little') + len(image) - 2 == (end or 0x1100)
+                assert image[2:4] == b'\x00\x10'
+                measure(decoders[dali], image[4:], data, 0x1000)
+                checks += 1
+
+        # BASIC line 0, SYS 2062, with a space after the SYS token.
+        stub = '0c0800009e2032303632000000'
+        for small in (False, True):
+            for effect in (False, True):
+                flags = (['--small'] if small else []) + (['--effect'] if effect else [])
+                run([*command, *select, '--sfx', '1024', '--stub', stub, *flags, str(prg)])
+                image = packed.read_bytes()
+                assert image.startswith(b'\x01\x08' + bytes.fromhex(stub))
+                execute(image, data, 0x1000, 2062, 1024, small, effect)
+                checks += 1
+
+        for flags in (['--stub', '00'], ['--sfx', '1024', '--stub', 'abc'],
+                      ['--sfx', '1024', '--stub', 'xz'],
+                      ['--sfx', '1024', '--stub', stub, '--relocate-sfx', '8192'],
+                      ['--relocate-end', '2'], ['--relocate-end', '65537'],
+                      ['--relocate-end', '8192', '--relocate-packed', '4096'],
+                      ['--relocate-end', '8192', '--inplace'],
+                      ['--relocate-end', '0xd100', '--exit-on-warn'],
+                      ['--relocate-end', '0xd100', '--exit_on_warn']):
+            packed.write_bytes(b'untouched')
+            result = subprocess.run([*command, *flags, str(prg)], capture_output=True)
+            assert result.returncode and packed.read_bytes() == b'untouched', flags
+            checks += 1
+        print('PRG relocation, custom stubs and option checks OK', flush=True)
         # Exercise header-reading entry points and the optional compact literal path.
         for dali in (False, True):
             data = b'abc' * 150 + b'Z' * 513
@@ -181,7 +225,11 @@ def main():
                     run([str(encoder), '--binfile', '--no-inplace', '--speed', str(speed),
                          *flags, '-o', str(packed), str(raw)])
                     run([str(encoder), '--binfile', *flags, '--verify-packed', str(packed), str(raw)])
-                    measure(decoders[dali], packed.read_bytes(), data, 0x1000)
+                    stream = packed.read_bytes()
+                    measure(decoders[dali], stream, data, 0x1000)
+                    if not dali:
+                        measure(compact, stream, data, 0x10fd)
+                        checks += 1
                     checks += 1
             if name in ('mixed', 'long', 'pages'):
                 for dali in (False, True):
@@ -189,7 +237,11 @@ def main():
                     flags = ['-dali'] if dali else []
                     run([str(encoder), '--binfile', '--short', '--speed', '15',
                          *flags, '-o', str(packed), str(raw)])
-                    measure(decoders[dali], packed.read_bytes(), data, 0x1000)
+                    stream = packed.read_bytes()
+                    measure(decoders[dali], stream, data, 0x1000)
+                    if not dali:
+                        measure(compact, stream, data, 0x10fd)
+                        checks += 1
                     checks += 1
             print(f'raw OK: {name}', flush=True)
         # Host-side format limits, not full-memory 6502 execution: the decoder,

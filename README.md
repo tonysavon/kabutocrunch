@@ -5,6 +5,20 @@ decrunchers. It draws on ZX0's LZ coding ideas and TSCrunch's explicit RLE
 support, with a dedicated fast path for repeated bytes. Its proprietary
 bitstream and decoder modifications make decrunching faster than Dali.
 
+*Across six C64 games, KabutoCrunch with `--speed 0` packed within **1.8%**
+of Exomizer 3.1.2’s size and decoded **2.14× as fast**. At the default
+setting, it decoded **2.37× as fast** overall and up to **3× as fast** on Abbey.*
+
+[Download KabutoCrunch 1.02](https://github.com/tonysavon/kabutocrunch/releases/tag/v1.02)
+
+![C64 crunchers compared by decoding speed and space saved across six games](benchmarks/scatterplot.png)
+
+The chart compares Chopper Command, Keystone Kapers, Crackpots, Frostbite,
+Abbey and Mappy. Exomizer’s default decoder took 22,878,822 cycles for
+125,712 packed bytes. KabutoCrunch used 127,950 bytes at `--speed 0` and
+129,739 bytes at the default `--speed 2`. The decoder optimisation results
+in [performance.md](docs/performance.md) use a different game selection.
+
 Dali compatibility is supported through the `--dali` switch, and a faster
 Dali-compatible decoder is provided.
 
@@ -64,8 +78,8 @@ assembly-time decision, independent of which executable compressed the data.
 The KickAssembler plugin needs no change: define the symbol in the application
 that imports its decoder.
 
-With default fast literals, raw Kabuto/Dali decoders grow from 383/395 bytes to
-385/396 bytes. Legal SFX zero-page footprints are 238 bytes (fast), 245 (fast
+With default fast literals, raw Kabuto/Dali decoders grow from 376/395 bytes to
+377/396 bytes. Legal SFX zero-page footprints are 238 bytes (fast), 245 (fast
 with effect), 187 (small), and 194 (small with effect), all below 255 bytes.
 The replacements add a few cycles at offset setup and SFX setup/length handling;
 the compressed formats and compression ratios are unchanged.
@@ -118,14 +132,32 @@ compression, decompression, and verification. It does not alter the parser:
 `-dali --speed 0` gives the size-first Dali parse, while plain `-dali` uses the
 faster default parse.
 
+## PRG relocation
+
+Select bytes by their original PRG addresses, then set the destination with
+`--relocate-origin`. The following example selects 256 bytes starting at
+`$2100`, decompresses to `$1000`, and places the last packed byte at `$8fff`.
+
+```sh
+./kcrunch --from 0x2100 --to 0x2200 --relocate-origin 0x1000 --relocate-end 0x9000 -o slice.prg game.prg
+```
+
+Both `--to` and `--relocate-end` are exclusive. Use 65536 to end at the
+top of RAM. The packed load address accounts for the two-byte destination
+word. Choose either `--relocate-end` or `--relocate-packed` for a fixed
+end or start. The end option requires non-inplace PRG output and cannot
+be combined with SFX. For raw input, supply `--relocate-origin` to emit a PRG.
+
+Use `--exit-on-warn` (also `--exit_on_warn`) to fail before writing if the
+packed PRG overlaps C64 I/O at `$d000` through `$dfff`.
+
 ## 6502 Decruncher
 
 [`src/asm/dcrunch.asm`](src/asm/dcrunch.asm) provides the native KabutoCrunch
-decruncher. Its default build is 383 bytes and measures 25.555 cycles/output
-byte with the default parser setting, using **22.65% fewer cycles than the
-original Dali decoder** (321 bytes, 34.591 cycles/output byte). Comment out
-`KCRUNCH_FAST_LITERALS` for a 306-byte build measuring 28.994 cycles/output
-byte, still **13.39% fewer cycles than original Dali**.
+decruncher. Its default raw build is 376 bytes and averages 25.449 cycles
+per output byte. For the 292-byte version, define `KCRUNCH_COMPACT` before
+importing the decoder. It averages 26.734 cycles per output byte. Both
+builds read the same packed data.
 
 [`src/asm/dcrunch_dali.asm`](src/asm/dcrunch_dali.asm) provides KabutoCrunch's
 optimized Dali-compatible decoder. It is 395 bytes and measures 28.046
@@ -272,6 +304,9 @@ explicit PRGs to benchmark another set:
 ```sh
 python tools/benchmark_cycles.py path/to/game.prg
 
+# Benchmark the compact KabutoCrunch decoder
+python tools/benchmark_cycles.py --compact path/to/game.prg
+
 # Benchmark standard Dali with its matching decoder
 python tools/benchmark_cycles.py --dali --speed 0
 ```
@@ -308,6 +343,20 @@ use `$37` for the normal KERNAL handler.
 Output must avoid zero page/stack and must not overwrite unread packed data
 at the top of RAM. Invalid layouts are rejected before opening the output file.
 Prefix dictionaries and C verify/decode modes cannot be combined with SFX.
+
+### Custom BASIC stub
+
+`--stub` replaces the default BASIC header with hexadecimal byte pairs.
+Omit the load address. The loader starts at `$0801` plus the stub length.
+The example below encodes BASIC line 0 with `SYS 2062` and a 13-byte stub.
+
+```sh
+./kcrunch --sfx 4096 --stub 0c0800009e2032303632000000 -o custom.prg game.prg
+```
+
+KabutoCrunch adjusts the loader pointers. You supply the correct BASIC line
+link and SYS address. The tool checks hex syntax and layout, without parsing
+BASIC. Use `--stub` with `--sfx` only, without `--relocate-sfx`.
 
 ## Release tests
 
