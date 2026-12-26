@@ -5,9 +5,7 @@ decrunchers. It draws on ZX0's LZ coding ideas and TSCrunch's explicit RLE
 support, with a dedicated fast path for repeated bytes. Its proprietary
 bitstream and decoder modifications make decrunching faster than Dali.
 
-*Across six C64 games, KabutoCrunch with `--speed 0` packed within **1.8%**
-of Exomizer 3.1.2’s size and decoded **2.14× as fast**. At the default
-setting, it decoded **2.37× as fast** overall and up to **3× as fast** on Abbey.*
+*KabutoCrunch achieves compression within **~2% of Exomizer**, while decoding up to **3× faster**.*
 
 [Download KabutoCrunch 1.02](https://github.com/tonysavon/kabutocrunch/releases/tag/v1.02)
 
